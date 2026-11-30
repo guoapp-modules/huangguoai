@@ -746,8 +746,12 @@ function playMedia(base, sourceId, episode, chapterReferer) {
     throw dataShapeError("播放地址字段类型不符");
   }
   const referer = base === siteBaseUrl ? firstNonEmpty(chapterReferer || "", base + "/") : base + "/";
-  const found = isRecord(streams) ? firstNonEmpty(streams.main || "", streams.hevc || "") : "";
-  return { url: normalizeMediaUrl(base + "/", found), referer };
+  const urls = isRecord(streams) ? [streams.main, streams.hevc].map((url) => normalizeMediaUrl(base + "/", url)).filter(Boolean) : [];
+  const [url, ...alternates] = new Set(urls);
+  if (!url) {
+    throw new Error("黄果站点未返回有效播放地址");
+  }
+  return { url, referer, variants: alternates.map((address) => ({ url: address, referer })) };
 }
 
 function rankingMetric(row) {
@@ -890,8 +894,7 @@ module.exports = {
     if (!sourceIdPattern.test(sourceId) || episode < 1) {
       throw new Error("黄果集数无效");
     }
-    const media = requestSite("playback-site", (base) => playMedia(base, sourceId, episode, task.chapter.referer));
-    return host.finishMedia(media);
+    return requestSite("playback-site", (base) => playMedia(base, sourceId, episode, task.chapter.referer));
   },
 
   rankingPage(boardId, page) {
