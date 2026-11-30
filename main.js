@@ -7,8 +7,10 @@ const edgePlayback = "playback";
 const edgeMaxSequence = 16384;
 const edgeMaxLifetime = 600;
 const edgeSessionFailure = "黄果播放会话已失效";
-const baseMirrors = ["https://huangguoai.com", "https://thu.lbvrhyir.cc", "https://pku.xxbgwypx.cc", "https://ttvoij.ediayikma.cc", "https://thu.ediayikma.cc", "https://pku.ediayikma.cc", "https://fdu.ediayikma.cc", "https://thu.agdkczeyx.cc"];
-const mirrorDomains = ["lbvrhyir.cc", "xxbgwypx.cc", "ediayikma.cc", "agdkczeyx.cc"];
+const addressPageUrl = "https://huangguoai.ai/";
+const mirrorOriginPattern = /^https:\/\/[a-z0-9-]+\.(?:qxeylvrkf|qdzsjtzsb)\.cc\/?$/i;
+const routeCacheMs = 10 * 60 * 1000;
+const siteRequestTimeoutMs = 4000;
 const categories = [
   { id: "ai-duanju", name: "AI 短剧" },
   { id: "ai-manju", name: "AI 漫剧" },
@@ -445,56 +447,72 @@ function parseCards(value, pageUrl, category) {
   return items;
 }
 
-function rehost(raw, mirror) {
-  const address = parseAddress(raw);
-  const target = parseAddress(mirror);
-  if (!address || !target || target.host === "") {
-    return "";
+function publishedMirrors() {
+  const cached = host.cacheGet("published-mirrors");
+  if (cached !== null) {
+    return JSON.parse(cached);
   }
-  return target.scheme + "://" + target.host + raw.slice((address.scheme + "://" + address.host).length);
-}
-
-function generatedMirrors(seed, count) {
-  const found = [];
-  const seen = new Set();
-  for (let index = 0; found.length < count && index < count * 4; index++) {
-    const hex = host.hexEncode(host.sha256(host.utf8Encode(seed + ":" + index)));
-    let sub = hex.slice(0, 6).replace(/^[0-9]+/, "");
-    if (sub.length < 4) {
-      sub = hex.slice(6, 12);
+  const mirrors = new Set();
+  const visit = (node) => {
+    if (mirrors.size >= 2) {
+      return;
     }
-    if (sub.length > 6) {
-      sub = sub.slice(0, 6);
+    const attrs = node.attrs || {};
+    if (node.tag === "a" && Object.prototype.hasOwnProperty.call(attrs, "data-route-enter") && mirrorOriginPattern.test(attrs.href || "")) {
+      mirrors.add(attrs.href.replace(/\/$/, "").toLowerCase());
     }
-    if (sub.length < 3 || seen.has(sub)) {
-      continue;
-    }
-    seen.add(sub);
-    found.push("https://" + sub + "." + mirrorDomains[found.length % mirrorDomains.length]);
-  }
-  return found;
-}
-
-function urlCandidates(raw) {
-  const address = parseAddress(raw);
-  if (!address || address.hostname !== "huangguoai.com") {
-    return [raw];
-  }
-  const found = [];
-  const add = (candidate) => {
-    if (candidate !== "" && !found.includes(candidate)) {
-      found.push(candidate);
-    }
+    (node.children || []).forEach(visit);
   };
-  baseMirrors.forEach((mirror, index) => {
-    if (index === 1) {
-      for (const generated of generatedMirrors(raw, 8)) {
-        add(rehost(raw, generated));
+  try {
+    const page = host.fetch({ url: addressPageUrl, limit: 512 << 10, timeoutMs: siteRequestTimeoutMs });
+    visit(host.parseHtml(page.body));
+  } catch {
+    // A short cache lets another request retry the release page later.
+  }
+  const routes = Array.from(mirrors);
+  host.cacheSet("published-mirrors", JSON.stringify(routes), routes.length > 0 ? routeCacheMs : 30000);
+  return routes;
+}
+
+function siteFetch(request) {
+  let response;
+  try {
+    response = host.fetch({ ...request, timeoutMs: siteRequestTimeoutMs, anyStatus: true });
+  } catch (error) {
+    error.retrySite = !error.status && !error.blocked && !error.backoff && !error.oversized;
+    throw error;
+  }
+  if (!response.blocked && (response.status === 408 || response.status >= 500)) {
+    const error = new Error("黄果接口请求失败：HTTP " + response.status);
+    error.retrySite = true;
+    throw error;
+  }
+  return response;
+}
+
+function requestSite(cacheKey, request) {
+  const preferred = host.cacheGet(cacheKey) || siteBaseUrl;
+  const candidates = preferred === siteBaseUrl ? [siteBaseUrl] : [preferred, siteBaseUrl];
+  let lastError;
+  let discovered = false;
+  for (let index = 0; index < candidates.length; index++) {
+    const base = candidates[index];
+    try {
+      const result = request(base);
+      host.cacheSet(cacheKey, base, routeCacheMs);
+      return result;
+    } catch (error) {
+      if (!error.retrySite) {
+        throw error;
       }
+      lastError = error;
     }
-    add(rehost(raw, mirror));
-  });
-  return found.length === 0 ? [raw] : found;
+    if (!discovered && index === candidates.length - 1) {
+      discovered = true;
+      candidates.push(...publishedMirrors().filter((mirror) => !candidates.includes(mirror)));
+    }
+  }
+  throw lastError;
 }
 
 function apiReply(text) {
@@ -517,9 +535,10 @@ function apiReply(text) {
 }
 
 function api(path) {
-  const address = siteBaseUrl + path;
-  const response = host.fetchText({ url: address, referer: siteBaseUrl + "/", mirrors: urlCandidates(address) });
-  return apiReply(response.body);
+  return requestSite("api-site", (base) => {
+    const response = siteFetch({ url: base + path, headers: { Referer: base + "/", Accept: "application/json" } });
+    return apiReply(response.body);
+  });
 }
 
 function dataShapeError(message) {
@@ -556,14 +575,12 @@ function uniqueChapters(chapters) {
 }
 
 function edgePost(base, body) {
-  return host.fetch({
+  return siteFetch({
     method: "POST",
     url: base + "/api/" + edgePlayback + "/request",
     body: goJson(body),
     headers: { "Content-Type": "application/json", "User-Agent": userAgent, Origin: base, Referer: base + "/", "Accept-Language": "zh-CN,zh;q=0.9" },
     limit: 2 << 20,
-    timeoutMs: 12000,
-    anyStatus: true,
   });
 }
 
@@ -700,8 +717,7 @@ function edgeExchange(session, method, path, body, contentType) {
   return host.utf8Decode(host.base64Decode(inner.body || ""));
 }
 
-function edgeCall(method, path, body, contentType) {
-  const base = firstNonEmpty(host.preferredSite(), siteBaseUrl).replace(/\/+$/, "");
+function edgeCall(base, method, path, body, contentType) {
   const data = host.exclusive(() => {
     for (let attempt = 0; ; attempt++) {
       const cached = host.cacheGet("edge-session");
@@ -723,17 +739,15 @@ function edgeCall(method, path, body, contentType) {
   return apiReply(data);
 }
 
-function playUrl(sourceId, episode) {
-  if (!sourceIdPattern.test(sourceId) || episode < 1) {
-    throw new Error("黄果集数无效");
-  }
-  const play = edgeCall("POST", "/api/videos/" + encodeURIComponent(sourceId) + "/episodes/" + episode + "/playback", "{}", "application/json");
+function playMedia(base, sourceId, episode, chapterReferer) {
+  const play = edgeCall(base, "POST", "/api/videos/" + encodeURIComponent(sourceId) + "/episodes/" + episode + "/playback", "{}", "application/json");
   const streams = isRecord(play) ? play.streams : null;
   if (streams !== undefined && streams !== null && (!isRecord(streams) || !stringFields(streams, ["main", "hevc"]))) {
     throw dataShapeError("播放地址字段类型不符");
   }
+  const referer = base === siteBaseUrl ? firstNonEmpty(chapterReferer || "", base + "/") : base + "/";
   const found = isRecord(streams) ? firstNonEmpty(streams.main || "", streams.hevc || "") : "";
-  return normalizeMediaUrl(siteBaseUrl + "/", found);
+  return { url: normalizeMediaUrl(base + "/", found), referer };
 }
 
 function rankingMetric(row) {
@@ -872,8 +886,12 @@ module.exports = {
     if (separator < 0 || sourceId === "") {
       throw new Error("黄果剧集信息无效");
     }
-    const address = playUrl(sourceId, chapterEpisode(task.chapter, task.index));
-    return host.finishMedia({ url: address, referer: firstNonEmpty(task.chapter.referer || "", siteBaseUrl + "/") });
+    const episode = chapterEpisode(task.chapter, task.index);
+    if (!sourceIdPattern.test(sourceId) || episode < 1) {
+      throw new Error("黄果集数无效");
+    }
+    const media = requestSite("playback-site", (base) => playMedia(base, sourceId, episode, task.chapter.referer));
+    return host.finishMedia(media);
   },
 
   rankingPage(boardId, page) {
