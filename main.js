@@ -638,28 +638,31 @@ module.exports = {
   },
 
   catalogPage(page, category) {
-    let selected = categories;
-    if (category !== "") {
-      const found = categories.find((entry) => entry.id === category);
-      if (found) {
-        selected = [found];
+    if (category === "") {
+      const result = api("/api/videos?" + encodeQuery({ sort: "hot", page: String(page), size: "24" }));
+      if (result !== null && !isRecord(result)) {
+        throw dataShapeError("目录类型不符");
       }
+      const pagination = result === null ? null : result.pagination;
+      if (pagination !== undefined && pagination !== null && (!isRecord(pagination) || !integerFields(pagination, ["pages"]))) {
+        throw dataShapeError("分页字段类型不符");
+      }
+      const pages = isRecord(pagination) ? pagination.pages || 0 : 0;
+      const items = parseCards(result === null ? null : result.items, siteBaseUrl + "/", "");
+      return { items, hasMore: pages > 0 ? page < pages : items.length >= 24 };
+    }
+    const entry = categories.find((item) => item.id === category);
+    if (!entry) {
+      throw new Error("黄果分类无效");
     }
     let items = [];
-    const failures = [];
-    let more = false;
-    for (const entry of selected) {
-      let found = [];
-      try {
-        const body = api("/api/videos/category/" + encodeURIComponent(entry.id) + "?sort=hot&page=" + page + "&size=24");
-        found = parseCards(body, siteBaseUrl + "/", entry.name);
-      } catch (error) {
-        failures.push(entry.name + ": " + error.message);
-      }
-      items = items.concat(found);
-      more = more || found.length >= 24;
+    try {
+      const body = api("/api/videos/category/" + encodeURIComponent(entry.id) + "?sort=hot&page=" + page + "&size=24");
+      items = parseCards(body, siteBaseUrl + "/", entry.name);
+    } catch (error) {
+      return { items: [], hasMore: false, warning: entry.name + ": " + error.message };
     }
-    return { items, hasMore: more || failures.length > 0, warning: failures.join("\n") };
+    return { items, hasMore: items.length >= 24 };
   },
 
   search(page, query) {
