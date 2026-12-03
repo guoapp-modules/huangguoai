@@ -4,12 +4,8 @@ const channel = "huangguoai.com";
 const searchPageSize = 20;
 const baseMirrors = ["https://huangguoai.com", "https://thu.lbvrhyir.cc", "https://pku.xxbgwypx.cc", "https://ttvoij.ediayikma.cc", "https://thu.ediayikma.cc", "https://pku.ediayikma.cc", "https://fdu.ediayikma.cc", "https://thu.agdkczeyx.cc"];
 const mirrorDomains = ["lbvrhyir.cc", "xxbgwypx.cc", "ediayikma.cc", "agdkczeyx.cc"];
-const categories = [
-  { id: "ai-duanju", name: "AI 短剧" },
-  { id: "ai-manju", name: "AI 漫剧" },
-  { id: "ai-huanlian", name: "AI 换脸" },
-  { id: "ai-mogai", name: "AI 魔改" },
-];
+const categoryCacheKey = "categories";
+const categoryCacheTtlMs = 10 * 60 * 1000;
 const rankingBoards = {
   "huangguo-hot": { name: "热播榜", path: "hot" },
   "huangguo-recommend": { name: "推荐榜", path: "recommend" },
@@ -530,6 +526,59 @@ function api(path) {
   return publicCall("GET", path);
 }
 
+function cachedCategories() {
+  const raw = host.cacheGet(categoryCacheKey);
+  if (raw === null) {
+    return null;
+  }
+  try {
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function categoryList(force) {
+  if (!force) {
+    const cached = cachedCategories();
+    if (cached !== null) {
+      return cached;
+    }
+  }
+  let result;
+  try {
+    result = api("/api/site/categories/video");
+  } catch (error) {
+    const cached = cachedCategories();
+    if (cached !== null) {
+      return cached;
+    }
+    throw error;
+  }
+  if (result !== null && !isRecord(result)) {
+    throw dataShapeError("分类类型不符");
+  }
+  const rows = isRecord(result) && Array.isArray(result.items) ? result.items : [];
+  const list = [];
+  const seen = new Set();
+  for (const value of rows) {
+    const row = isRecord(value) ? value : {};
+    const id = mapString(row, "route");
+    const name = mapString(row, "name");
+    if (id === "" || name === "" || !sourceIdPattern.test(id) || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    list.push({ id, name });
+  }
+  if (list.length === 0) {
+    throw new Error("黄果暂未返回分类");
+  }
+  host.cacheSet(categoryCacheKey, JSON.stringify(list), categoryCacheTtlMs);
+  return list;
+}
+
 function dataShapeError(message) {
   return new Error("黄果接口数据格式已变化：" + message);
 }
@@ -630,11 +679,15 @@ function parseRanking(rows, pageUrl) {
 
 module.exports = {
   validCategory(category) {
-    return categories.some((entry) => entry.id === category);
+    const cached = cachedCategories();
+    if (cached !== null) {
+      return cached.some((entry) => entry.id === category);
+    }
+    return sourceIdPattern.test(category);
   },
 
-  categories() {
-    return categories.slice();
+  categories(force) {
+    return categoryList(force === true);
   },
 
   catalogPage(page, category) {
@@ -651,7 +704,7 @@ module.exports = {
       const items = parseCards(result === null ? null : result.items, siteBaseUrl + "/", "");
       return { items, hasMore: pages > 0 ? page < pages : items.length >= 24 };
     }
-    const entry = categories.find((item) => item.id === category);
+    const entry = categoryList(false).find((item) => item.id === category);
     if (!entry) {
       throw new Error("黄果分类无效");
     }
