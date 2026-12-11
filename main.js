@@ -802,4 +802,13 @@ module.exports = {
       throw new Error(board.name + ": " + error.message);
     }
   },
+
+  coverDecrypt() {
+    return {
+      type: "aes-cbc",
+      key: "66356439363564663735333336323730",
+      iv: "39376236303339346162633266626531",
+      padding: "pkcs7",
+    };
+  },
 };
